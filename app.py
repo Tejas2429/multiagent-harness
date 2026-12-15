@@ -1,98 +1,139 @@
-"""Run with: streamlit run app.py"""
+"""Mini ChatGPT for CreateHQ employees.  Run:  uv run streamlit run app.py
 
+Branch 08: every step is traced (in the app, and in Langfuse if configured).
+"""
 from __future__ import annotations
 
 import uuid
-from pathlib import Path
 
 import streamlit as st
-from dotenv import load_dotenv
+from langgraph.types import Command
 
-from harness.agents import run_turn
-from harness.store import Store
+from harness_demo.agent import build_agent
+from harness_demo.config import load_aws_secrets
+from harness_demo.mcp_tools import mcp_status
+from harness_demo.memory import facts, save_thread, threads
+from harness_demo.models import describe, get_model
+from harness_demo.observability import Trace, langfuse_enabled
+from harness_demo.persistence import open_state
+from harness_demo.run import stream_run, thread
+from harness_demo.tools import outbox
+from harness_demo.user_context import DEMO_USERS
 
-ROOT = Path(__file__).resolve().parent
-load_dotenv(ROOT / ".env")
-st.set_page_config(page_title="CreateHQ Assistant", page_icon="💬", layout="wide")
+st.set_page_config(page_title="CreateHQ Assistant", page_icon="💬")
+S = st.session_state
 
 
 @st.cache_resource
-def get_store() -> Store:
-    return Store()
+def system():
+    """One agent and one set of databases for the whole server process."""
+    load_aws_secrets()               # no-op unless AWS_SECRETS_ID is set
+    state, trace = open_state(), Trace()
+    agent = build_agent(checkpointer=state.checkpointer, store=state.store,
+                        trace=trace)
+    return agent, state, trace
 
 
-store = get_store()
-if "user_id" not in st.session_state:
-    st.session_state.user_id = "demo-user"
-if "thread_id" not in st.session_state:
-    st.session_state.thread_id = uuid.uuid4().hex
-if "pending_email" not in st.session_state:
-    st.session_state.pending_email = None
-if "trace" not in st.session_state:
-    st.session_state.trace = []
+agent, state, trace = system()
+user = DEMO_USERS[st.sidebar.selectbox("Signed in as", list(DEMO_USERS))]
+st.sidebar.caption(f"Model: {describe(get_model())}")
 
-with st.sidebar:
-    st.title("CreateHQ Assistant")
-    st.caption("Local multi-agent harness · demo user")
-    if st.button("＋ New chat", use_container_width=True):
-        st.session_state.thread_id = uuid.uuid4().hex
-        st.session_state.pending_email = None
-        st.session_state.trace = []
-        st.rerun()
-    threads = store.threads(st.session_state.user_id)
-    if threads:
-        options = {t["id"]: t["title"] for t in threads}
-        selected = st.selectbox("Recent chats", list(options), format_func=lambda x: options[x])
-        if selected != st.session_state.thread_id:
-            st.session_state.thread_id = selected
-            st.session_state.pending_email = None
+# ---------------------------------------------------------------- chats
+mine = threads(state.store, user.user_id)
+if st.sidebar.button("➕ New chat", use_container_width=True) or \
+        S.get("user") != user.user_id or "thread" not in S:
+    S.thread, S.user = uuid.uuid4().hex, user.user_id
+ids = [S.thread] + [t["id"] for t in mine if t["id"] != S.thread]
+names = {t["id"]: t["title"] for t in mine}
+S.thread = st.sidebar.radio("Chats", ids, format_func=lambda i: names.get(
+    i, "New chat"), index=0)
+cfg = thread(S.thread, user_id=user.user_id, tags=["app"])
+
+with st.sidebar.expander(f"Memory · {len(facts(state.store, user.user_id))} facts"):
+    for f in facts(state.store, user.user_id):
+        col, rm = st.columns([5, 1])
+        col.write(f"• {f['fact']}")
+        if rm.button("✕", key=f"forget-{f['key']}"):
+            state.store.delete(("memories", user.user_id), f["key"])
             st.rerun()
-    st.divider()
-    st.caption("Model provider: " + __import__("os").getenv("MODEL_PROVIDER", "fake"))
-    with st.expander(f"Memory · {len(store.memories(st.session_state.user_id))}"):
-        for fact in store.memories(st.session_state.user_id):
-            left, right = st.columns([5, 1])
-            left.write(fact)
-            if right.button("×", key="forget-" + fact):
-                store.forget(st.session_state.user_id, fact)
-                st.rerun()
-    with st.expander(f"Local outbox · {len(store.outbox(st.session_state.user_id))}"):
-        for item in store.outbox(st.session_state.user_id):
-            st.write(f"**To:** {item['recipient']}  \n**Subject:** {item['subject']}")
-    with st.expander("Run trace"):
-        for item in st.session_state.trace:
-            st.caption("• " + item)
+with st.sidebar.expander("Connections (MCP)"):
+    for srv in mcp_status():
+        st.write(("🟢 " if srv.ok else "🔴 ") + srv.name, ", ".join(srv.tools)
+                 or srv.error)
 
 st.title("💬 CreateHQ Assistant")
-st.caption("Ask about company policies, find a colleague, calculate, or save a memory.")
-for message in store.messages(st.session_state.user_id, st.session_state.thread_id):
-    with st.chat_message(message["role"]):
-        st.markdown(message["content"])
+st.caption(f"Local-first multi-agent harness · signed in as {user.name} ({user.role})")
 
-pending = st.session_state.pending_email
-if pending:
-    st.subheader("Review email draft")
-    recipient = st.text_input("Recipient", value=pending["recipient"])
-    subject = st.text_input("Subject", value=pending["subject"])
-    body = st.text_area("Body", value=pending["body"], height=150)
-    approve, reject = st.columns(2)
-    if approve.button("Approve to local outbox", type="primary"):
-        store.approve_email(st.session_state.user_id, recipient, subject, body)
-        st.session_state.pending_email = None
-        st.session_state.trace.append("User approved email draft; saved to local outbox.")
-        st.success("Approved and saved to the local outbox. No email was sent.")
-        st.rerun()
-    if reject.button("Reject draft"):
-        st.session_state.pending_email = None
-        st.session_state.trace.append("User rejected email draft.")
-        st.info("Draft rejected.")
-        st.rerun()
+# ---------------------------------------------------------------- history (from the checkpointer)
+S.setdefault("steps", {})                     # answer id -> its tool steps
+saved = agent.get_state(cfg).values.get("messages", [])
+for m in saved:
+    if m.type == "human" or (m.type == "ai" and m.content):
+        with st.chat_message("user" if m.type == "human" else "assistant"):
+            st.markdown(m.text)
+            for step in S.steps.get(m.id, []):
+                st.caption(step)
 
-if prompt := st.chat_input("Message the assistant…", disabled=bool(st.session_state.pending_email)):
-    history = store.messages(st.session_state.user_id, st.session_state.thread_id)
-    store.add_message(st.session_state.user_id, st.session_state.thread_id, "user", prompt)
-    result = run_turn(st.session_state.user_id, prompt, history, store)
-    store.add_message(st.session_state.user_id, st.session_state.thread_id, "assistant", result.answer)
-    st.session_state.trace = result.trace
-    st.session_state.pending_email = result.pending_email
+# ---------------------------------------------------------------- one run
+
+
+def run(payload):
+    """Stream one run: steps live, answer token by token, pause for approval."""
+    steps, answer = [], ""
+    with st.chat_message("assistant"):
+        status, box = st.status("Working…", expanded=True), st.empty()
+        for ev in stream_run(agent, payload, context=user, config=cfg):
+            if ev.kind == "step":
+                steps.append(ev.text)
+                status.write(ev.text)
+            elif ev.kind == "token":
+                answer += ev.text
+                box.markdown(answer + "▌")
+        status.update(label=f"Done · {len(steps)} steps", state="complete",
+                      expanded=False)
+        box.markdown(answer)
+    final = agent.get_state(cfg).values["messages"][-1]
+    S.steps[final.id] = steps
     st.rerun()
+
+
+# ---------------------------------------------------------------- approval
+snapshot = agent.get_state(cfg)              # a paused run lives in the checkpointer,
+pending = snapshot.interrupts[0].value if snapshot.interrupts else None  # not the page
+if pending:
+    with st.chat_message("assistant"):
+        st.warning("Approval needed before this action runs:")
+        action = pending["action_requests"][0]
+        st.code(f"{action['name']}({action['args']})")
+        body = st.text_area("Edit the email body (optional)",
+                            action["args"].get("body", ""))
+        a, e, r = st.columns(3)
+        decision = None
+        if a.button("✅ Approve"):
+            decision = {"type": "approve"}
+        if e.button("✏️ Approve edited draft"):
+            decision = {"type": "edit", "edited_action": {
+                "name": action["name"], "args": {**action["args"], "body": body}}}
+        if r.button("❌ Reject"):
+            decision = {"type": "reject", "message": "The user said no."}
+        if decision:
+            run(Command(resume={"decisions": [decision]}))
+
+# ---------------------------------------------------------------- input
+if prompt := st.chat_input("Ask about leave, people, news, or tell me about you…",
+                           disabled=bool(pending)):
+    st.chat_message("user").markdown(prompt)
+    if not saved:
+        save_thread(state.store, user.user_id, S.thread, prompt)
+    run({"messages": [("user", prompt)]})   # the checkpointer has the rest
+
+with st.sidebar.expander(f"Trace · {len(trace.events)} steps"):
+    st.caption("Langfuse: on" if langfuse_enabled() else
+               "Langfuse: off (set LANGFUSE_* keys in .env)")
+    st.dataframe(trace.events[-20:], hide_index=True)
+
+outbox_items = outbox(state.store, user.user_id)
+if outbox_items:
+    with st.sidebar.expander(f"Local outbox · {len(outbox_items)} approved drafts"):
+        st.caption("Drafts are saved locally; no email provider is connected.")
+        st.json(outbox_items)
